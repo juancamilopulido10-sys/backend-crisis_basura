@@ -1,5 +1,5 @@
-import io
 from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Form, File, UploadFile, Query, status
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
@@ -9,12 +9,21 @@ from database import get_db
 from models import Reporte
 from schemas import (
     ReporteCreate, ReporteOut, EstadoUpdate, GeoCollection, GeoFeature,
-    GeoProperties, iso_z,
+    GeoProperties, iso_z, ESTADOS_VALIDOS,
 )
+from repositories.sqlalchemy_repo import SqlAlchemyReporteRepository
+from services.reporte_service import ReporteService
+from services.exceptions import NotFoundError, InvalidStateError
 from auth import get_current_admin
 from utils import process_photo
 
+
 router = APIRouter()
+
+
+def get_service(db: Session = Depends(get_db)) -> ReporteService:
+    repo = SqlAlchemyReporteRepository(db)
+    return ReporteService(repo)
 
 
 def _to_out(r: Reporte) -> ReporteOut:
@@ -48,18 +57,22 @@ def _to_feature(r: Reporte) -> GeoFeature:
 
 
 @router.get("", response_model=GeoCollection)
-def listar_reportes(estado: Optional[str] = Query(None), db: Session = Depends(get_db)):
-    q = db.query(Reporte)
-    if estado:
-        q = q.filter(Reporte.estado == estado)
-    rows = q.order_by(Reporte.id).all()
+def listar_reportes(
+    estado: Optional[str] = Query(None),
+    service: ReporteService = Depends(get_service),
+):
+    try:
+        rows = service.listar(estado)
+    except InvalidStateError:
+        raise HTTPException(status_code=422, detail=[{"loc": ["query", "estado"], "msg": "Estado invalido", "type": "value_error"}])
     return GeoCollection(features=[_to_feature(r) for r in rows])
 
 
 @router.get("/{reporte_id}", response_model=ReporteOut)
-def detalle_reporte(reporte_id: int, db: Session = Depends(get_db)):
-    r = db.query(Reporte).filter(Reporte.id == reporte_id).first()
-    if r is None:
+def detalle_reporte(reporte_id: int, service: ReporteService = Depends(get_service)):
+    try:
+        r = service.obtener(reporte_id)
+    except NotFoundError:
         raise HTTPException(status_code=404, detail="El reporte no existe")
     return _to_out(r)
 
@@ -71,9 +84,8 @@ async def crear_reporte(
     tipo: str = Form(...),
     descripcion: str = Form(...),
     foto: Optional[UploadFile] = File(None),
-    db: Session = Depends(get_db),
+    service: ReporteService = Depends(get_service),
 ):
-    # Validacion con Pydantic para devolver 422 estilo FastAPI
     try:
         data = ReporteCreate(
             latitud=latitud,
@@ -96,25 +108,17 @@ async def crear_reporte(
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
-    r = Reporte(
-        latitud=data.latitud,
-        longitud=data.longitud,
-        tipo=data.tipo,
-        descripcion=data.descripcion,
-        estado="reportado",
-        foto=foto_bytes,
-        foto_mime=foto_mime,
-    )
-    db.add(r)
-    db.commit()
-    db.refresh(r)
+    r = service.crear(data.latitud, data.longitud, data.tipo, data.descripcion, foto_bytes, foto_mime)
     return _to_out(r)
 
 
 @router.get("/{reporte_id}/foto")
-def obtener_foto(reporte_id: int, db: Session = Depends(get_db)):
-    r = db.query(Reporte).filter(Reporte.id == reporte_id).first()
-    if r is None or r.foto is None:
+def obtener_foto(reporte_id: int, service: ReporteService = Depends(get_service)):
+    try:
+        r = service.obtener(reporte_id)
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="El reporte no existe")
+    if r.foto is None:
         raise HTTPException(status_code=404, detail="Foto no encontrada")
     return Response(content=r.foto, media_type=r.foto_mime or "image/jpeg")
 
@@ -123,27 +127,26 @@ def obtener_foto(reporte_id: int, db: Session = Depends(get_db)):
 def cambiar_estado(
     reporte_id: int,
     body: EstadoUpdate,
-    db: Session = Depends(get_db),
+    service: ReporteService = Depends(get_service),
     admin: str = Depends(get_current_admin),
 ):
-    r = db.query(Reporte).filter(Reporte.id == reporte_id).first()
-    if r is None:
+    try:
+        r = service.cambiar_estado(reporte_id, body.estado)
+    except InvalidStateError:
+        raise HTTPException(status_code=422, detail="Estado invalido")
+    except NotFoundError:
         raise HTTPException(status_code=404, detail="El reporte no existe")
-    r.estado = body.estado
-    db.commit()
-    db.refresh(r)
     return _to_out(r)
 
 
 @router.delete("/{reporte_id}", status_code=status.HTTP_204_NO_CONTENT)
 def eliminar_reporte(
     reporte_id: int,
-    db: Session = Depends(get_db),
+    service: ReporteService = Depends(get_service),
     admin: str = Depends(get_current_admin),
 ):
-    r = db.query(Reporte).filter(Reporte.id == reporte_id).first()
-    if r is None:
+    try:
+        service.eliminar(reporte_id)
+    except NotFoundError:
         raise HTTPException(status_code=404, detail="El reporte no existe")
-    db.delete(r)
-    db.commit()
     return None
